@@ -29,6 +29,28 @@ namespace FD
         public int played, wins, draws, losses, goalsFor, goalsAgainst;
         public List<Training> training = new List<Training>();
         public int[] staff = new int[6];            // уровни персонала 0..3 (см. Staff)
+        public string coachName = "";               // нанятый реальный главный тренер
+
+        public CoachData HiredCoach => string.IsNullOrEmpty(coachName) ? null : Database.FindCoach(coachName);
+
+        /// <summary>Прибавка главного тренера: реальный тренер (1★..5★ = +1..+5) или старый «безымянный» уровень персонала.</summary>
+        public int CoachBonus
+        {
+            get
+            {
+                var c = HiredCoach;
+                return Mathf.Max(StaffLevel(Coach), c != null ? c.DreamBonus : 0);
+            }
+        }
+
+        /// <summary>Нанять реального тренера. Прежний уходит без компенсации.</summary>
+        public bool HireCoach(CoachData c)
+        {
+            if (c == null || c.name == coachName || coins < c.Price) return false;
+            coins -= c.Price;
+            coachName = c.name;
+            return true;
+        }
 
         public const int MaxSquad = 25;
         public const int MaxStaffLevel = 3;
@@ -131,7 +153,7 @@ namespace FD
         /// <summary>Состав на матч: тренировки + бонусы персонала.</summary>
         public List<PlayerData> MatchLineup()
         {
-            int coach = StaffLevel(Coach), fit = StaffLevel(Fitness) * 2, gk = StaffLevel(GkCoach) * 3;
+            int coach = CoachBonus, fit = StaffLevel(Fitness) * 2, gk = StaffLevel(GkCoach) * 3;
             var list = new List<PlayerData>();
             foreach (var src in LineupPlayers())
             {
@@ -181,6 +203,7 @@ namespace FD
         {
             if (staff == null || staff.Length < 6) staff = new int[6];
             if (training == null) training = new List<Training>();
+            if (coachName == null || (coachName != "" && Database.FindCoach(coachName) == null)) coachName = "";
             training.RemoveAll(t => t.add == null || t.add.Length < 6);
             owned.RemoveAll(id => Database.Get(id) == null);
             lineup.RemoveAll(id => !owned.Contains(id));

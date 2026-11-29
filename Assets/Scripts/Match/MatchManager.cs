@@ -20,15 +20,14 @@ namespace FD
         public MatchState state;
         public float elapsed;
         public int homeGoals, awayGoals;
-        public PadInput input;
-        public float shotCharge;
         public FootballPlayer passReceiver;
+        bool TwoPlayers => home.human && away.human;
         public bool paused;
         /// <summary>Автотест: без человека, ускоренно.</summary>
         public bool autoplay;
 
         readonly List<string> scorers = new List<string>();
-        float stateTimer, bannerTimer, switchTimer, receiverTimer, homePossTime, awayPossTime;
+        float stateTimer, bannerTimer, switchTimer, switchTimer2, receiverTimer, homePossTime, awayPossTime;
         int homeShots, awayShots;
         string banner = "", bannerSub = "";
         bool secondHalf, showHelp = true;
@@ -54,7 +53,9 @@ namespace FD
             I = this;
             cam = Camera.main;
             home = MakeTeam(cfg.home, 1, cfg.homeHuman);
-            away = MakeTeam(cfg.away, -1, false);
+            away = MakeTeam(cfg.away, -1, cfg.homeHuman && cfg.awayHuman);
+            if (home.human) home.playerNo = 1;
+            if (away.human) away.playerNo = 2;
             home.opp = away;
             away.opp = home;
 
@@ -84,6 +85,9 @@ namespace FD
                 }
                 else t.doublePress = true;
             }
+            // тренерский стиль — для обеих команд, поверх сложности
+            home.ApplyCoach(cfg.home.coach);
+            away.ApplyCoach(cfg.away.coach);
 
             SpawnTeam(home, cfg.home);
             SpawnTeam(away, cfg.away);
@@ -92,7 +96,7 @@ namespace FD
             PlaceForKickoff(home);
             state = MatchState.Intro;
             stateTimer = introDur = autoplay ? 0.5f : 4f;
-            ShowBanner(home.name + "  —  " + away.name, cfg.title, 3.5f);
+            ShowBanner(home.name + "  —  " + away.name, cfg.title + "\n" + CoachLine(home) + "   vs   " + CoachLine(away), 3.5f);
             Stadium.SetCrowdColors(home.kit, away.kit);
 
             if (cam != null)
@@ -103,6 +107,11 @@ namespace FD
                 cam.fieldOfView = 40f;
             }
             Sfx.SetCrowd(true);
+        }
+
+        static string CoachLine(TeamController t)
+        {
+            return t.coach == null ? "без тренера" : t.coach.name + " " + new string('★', t.coach.stars) + " (" + t.coach.StyleName + ")";
         }
 
         static Color Shade(Color kit)
@@ -179,29 +188,88 @@ namespace FD
             }
         }
 
-        void ReadInput()
+        /// <summary>Раскладка одного игрока: клавиши движения + кнопки действий (+ кнопки геймпада).</summary>
+        struct Keys
+        {
+            public KeyCode up, down, left, right, sprint, pass, lob, shoot, through, skill, swap;
+            public KeyCode alt1, alt2, alt3, alt4, alt5, alt6, alt7;   // запасные клавиши (одиночная игра)
+            public int pad;                                              // 0 — любой геймпад, 1/2 — конкретный
+        }
+
+        static readonly Keys P1Solo = new Keys
+        {
+            up = KeyCode.W, down = KeyCode.S, left = KeyCode.A, right = KeyCode.D, sprint = KeyCode.LeftShift,
+            pass = KeyCode.Space, lob = KeyCode.E, shoot = KeyCode.F, through = KeyCode.R, skill = KeyCode.C, swap = KeyCode.Q,
+            alt1 = KeyCode.J, alt2 = KeyCode.L, alt3 = KeyCode.K, alt4 = KeyCode.I, alt5 = KeyCode.O, alt6 = KeyCode.Tab, alt7 = KeyCode.RightShift, pad = 0,
+        };
+        static readonly Keys P1Duo = new Keys
+        {
+            up = KeyCode.W, down = KeyCode.S, left = KeyCode.A, right = KeyCode.D, sprint = KeyCode.LeftShift,
+            pass = KeyCode.Space, lob = KeyCode.E, shoot = KeyCode.F, through = KeyCode.R, skill = KeyCode.C, swap = KeyCode.Q, pad = 1,
+        };
+        static readonly Keys P2Duo = new Keys
+        {
+            up = KeyCode.UpArrow, down = KeyCode.DownArrow, left = KeyCode.LeftArrow, right = KeyCode.RightArrow, sprint = KeyCode.RightShift,
+            pass = KeyCode.J, lob = KeyCode.L, shoot = KeyCode.K, through = KeyCode.I, skill = KeyCode.O, swap = KeyCode.U, pad = 2,
+        };
+
+        static bool K(KeyCode k, bool down) => k != KeyCode.None && (down ? Input.GetKeyDown(k) : Input.GetKey(k));
+
+        static bool Pad(int pad, int button, bool down)
+        {
+            // JoystickButtonN / Joystick1ButtonN / Joystick2ButtonN идут блоками по 20
+            KeyCode k = (KeyCode)((int)(pad == 1 ? KeyCode.Joystick1Button0 : pad == 2 ? KeyCode.Joystick2Button0 : KeyCode.JoystickButton0) + button);
+            return down ? Input.GetKeyDown(k) : Input.GetKey(k);
+        }
+
+        static PadInput Read(Keys k, bool useAxes)
         {
             var inp = new PadInput();
-            if (home.human && !autoplay)
+            float h, v;
+            if (useAxes) { h = Input.GetAxisRaw("Horizontal"); v = Input.GetAxisRaw("Vertical"); }
+            else
             {
-                float h = Input.GetAxisRaw("Horizontal"), v = Input.GetAxisRaw("Vertical");
-                // камера стоит сбоку (со стороны +x): вправо на экране = +z, вверх = -x
-                Vector3 mv = new Vector3(-v, 0f, h);
-                if (mv.sqrMagnitude > 1f) mv.Normalize();
-                inp.move = mv;
-                inp.sprint = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift) || Input.GetKey(KeyCode.JoystickButton5);
-                inp.passDown = Input.GetKeyDown(KeyCode.Space) || Input.GetKeyDown(KeyCode.J) || Input.GetKeyDown(KeyCode.JoystickButton0);
-                inp.lobDown = Input.GetKeyDown(KeyCode.E) || Input.GetKeyDown(KeyCode.L) || Input.GetKeyDown(KeyCode.JoystickButton2);
-                inp.shootHeld = Input.GetKey(KeyCode.F) || Input.GetKey(KeyCode.K) || Input.GetKey(KeyCode.JoystickButton1);
-                inp.shootDown = Input.GetKeyDown(KeyCode.F) || Input.GetKeyDown(KeyCode.K) || Input.GetKeyDown(KeyCode.JoystickButton1);
-                inp.switchDown = Input.GetKeyDown(KeyCode.Q) || Input.GetKeyDown(KeyCode.Tab) || Input.GetKeyDown(KeyCode.JoystickButton4);
+                h = (Input.GetKey(k.right) ? 1f : 0f) - (Input.GetKey(k.left) ? 1f : 0f);
+                v = (Input.GetKey(k.up) ? 1f : 0f) - (Input.GetKey(k.down) ? 1f : 0f);
             }
-            input = inp;
+            // камера стоит сбоку (со стороны +x): вправо на экране = +z, вверх = -x
+            Vector3 mv = new Vector3(-v, 0f, h);
+            if (mv.sqrMagnitude > 1f) mv.Normalize();
+            inp.move = mv;
+            inp.sprint = K(k.sprint, false) || K(k.alt7, false) || Pad(k.pad, 5, false);
+            inp.passDown = K(k.pass, true) || K(k.alt1, true) || Pad(k.pad, 0, true);
+            inp.passHeld = K(k.pass, false) || K(k.alt1, false) || Pad(k.pad, 0, false);
+            inp.lobDown = K(k.lob, true) || K(k.alt2, true) || Pad(k.pad, 2, true);
+            inp.shootHeld = K(k.shoot, false) || K(k.alt3, false) || Pad(k.pad, 1, false);
+            inp.shootDown = K(k.shoot, true) || K(k.alt3, true) || Pad(k.pad, 1, true);
+            inp.throughDown = K(k.through, true) || K(k.alt4, true) || Pad(k.pad, 3, true);
+            inp.skillDown = K(k.skill, true) || K(k.alt5, true) || Pad(k.pad, 9, true);
+            inp.switchDown = K(k.swap, true) || K(k.alt6, true) || Pad(k.pad, 4, true);
+            return inp;
+        }
+
+        /// <summary>Автотест: подменяет ввод первого игрока (бот жмёт «кнопки»).</summary>
+        public Func<PadInput> testInput;
+
+        void ReadInput()
+        {
+            home.input = away.input = new PadInput();
+            if (testInput != null && home.human) { home.input = testInput(); return; }
+            if (autoplay) return;
+            if (TwoPlayers)
+            {
+                home.input = Read(P1Duo, false);
+                away.input = Read(P2Duo, false);
+            }
+            else if (home.human) home.input = Read(P1Solo, true);
         }
 
         void Sim(float dt)
         {
             if (home.human) UpdateHumanSwitch(home, dt);
+            if (away.human) UpdateHumanSwitch(away, dt);
+            home.callPress -= dt;
+            away.callPress -= dt;
             AssignChasers(home);
             AssignChasers(away);
             if (passReceiver != null && (receiverTimer -= dt) <= 0f) passReceiver = null;
@@ -250,23 +318,26 @@ namespace FD
                 if (!ball.owner.isGK) SetControlled(t, ball.owner);
                 return;
             }
-            switchTimer -= dt;
-            if (input.switchDown)
+            ref float timer = ref (t == home ? ref switchTimer : ref switchTimer2);
+            timer -= dt;
+            if (t.input.switchDown)
             {
-                SetControlled(t, NearestToBall(t, t.controlled));
-                switchTimer = 0.8f;
+                // со стрелкой — на партнёра в ту сторону, без неё — на ближайшего к мячу
+                var pick = t.input.move.sqrMagnitude > 0.1f && t.controlled != null ? TeammateInDirection(t, t.input.move) : null;
+                SetControlled(t, pick ?? NearestToBall(t, t.controlled));
+                timer = 0.8f;
                 return;
             }
             if (passReceiver != null && passReceiver.team == t) return;
-            if (switchTimer <= 0f)
+            if (timer <= 0f)
             {
                 var n = NearestToBall(t, null);
-                float threshold = input.move.sqrMagnitude > 0.1f ? 12f : 5f;
+                float threshold = t.input.move.sqrMagnitude > 0.1f ? 12f : 5f;
                 if (t.controlled == null) SetControlled(t, n);
                 else if (n != null && n != t.controlled &&
                          U.FlatDist(t.controlled.Pos, ball.Pos) - U.FlatDist(n.Pos, ball.Pos) > threshold)
                     SetControlled(t, n);
-                switchTimer = 0.35f;
+                timer = 0.35f;
             }
         }
 
@@ -276,7 +347,7 @@ namespace FD
             if (t.controlled != null) t.controlled.SetMarker(false);
             t.controlled = p;
             p.SetMarker(true);
-            shotCharge = 0f;
+            t.shotCharge = 0f;
         }
 
         FootballPlayer NearestToBall(TeamController t, FootballPlayer exclude)
@@ -288,6 +359,25 @@ namespace FD
                 if (p.isGK || p == exclude) continue;
                 float d = U.FlatDist(p.Pos, ball.Pos);
                 if (d < bd) { bd = d; best = p; }
+            }
+            return best;
+        }
+
+        FootballPlayer TeammateInDirection(TeamController t, Vector3 dir)
+        {
+            FootballPlayer best = null;
+            float bs = float.MinValue;
+            Vector3 from = t.controlled.Pos, nd = U.Flat(dir).normalized;
+            foreach (var p in t.players)
+            {
+                if (p.isGK || p == t.controlled) continue;
+                Vector3 to = U.Flat(p.Pos - from);
+                float d = to.magnitude;
+                if (d < 1f) continue;
+                float al = Vector3.Dot(nd, to / d);
+                if (al < 0.5f) continue;
+                float sc = al * 3f - d * 0.05f - U.FlatDist(p.Pos, ball.Pos) * 0.02f;
+                if (sc > bs) { bs = sc; best = p; }
             }
             return best;
         }
@@ -322,6 +412,8 @@ namespace FD
             t.chaser = n1;
             bool oppHas = ball.owner != null && ball.owner.team != t;
             if (!t.human && oppHas && (t.doublePress || t.Progress(bp) < 0.4f)) t.chaser2 = n2;
+            // человек позвал партнёра (финт-кнопка в защите) — второй игрок идёт в прессинг
+            if (t.human && oppHas && t.callPress > 0f) t.chaser2 = n2;
         }
 
         public Vector3 PredictBall(FootballPlayer p)
@@ -624,10 +716,11 @@ namespace FD
             GiveBall(st);
             st.protectedTimer = 2f;
             st.setPiece = true;
-            if (home.human)
+            foreach (var t in new[] { home, away })
             {
-                if (kicking == home) SetControlled(home, st);
-                else SetControlled(home, NearestToBall(home, null));
+                if (!t.human) continue;
+                if (kicking == t) SetControlled(t, st);
+                else SetControlled(t, NearestToBall(t, null));
             }
             state = MatchState.Kickoff;
             stateTimer = autoplay ? 0.3f : 1f;
@@ -745,21 +838,24 @@ namespace FD
             UI.Box(new Rect(sb.x + 350, sb.y + 12, 12, 26), away.kit);
             GUI.Label(new Rect(sb.x + 372, sb.y, 90, 50), CurrentMinute() + "'", UI.scoreTime);
 
-            // игрок под управлением
-            var c = home.controlled;
-            if (home.human && c != null && cam != null && state != MatchState.Goal)
+            // игроки под управлением
+            foreach (var t in new[] { home, away })
             {
+                var c = t.controlled;
+                if (!t.human || c == null || cam == null || state == MatchState.Goal) continue;
                 Vector3 sp = cam.WorldToScreenPoint(c.Pos + Vector3.up * 2.35f);
-                if (sp.z > 0f)
+                if (sp.z <= 0f) continue;
+                float gx = sp.x / UI.Scale, gy = (Screen.height - sp.y) / UI.Scale;
+                string tag = TwoPlayers ? "P" + t.playerNo + "  " + c.data.name : c.data.name;
+                var old = GUI.color;
+                if (t.playerNo == 2) GUI.color = new Color(0.55f, 0.9f, 1f);
+                GUI.Label(new Rect(gx - 110, gy - 42, 220, 24), tag, UI.nameTag);
+                GUI.Label(new Rect(gx - 20, gy - 22, 40, 22), "▼", UI.arrow);
+                GUI.color = old;
+                if (t.shotCharge > 0f)
                 {
-                    float gx = sp.x / UI.Scale, gy = (Screen.height - sp.y) / UI.Scale;
-                    GUI.Label(new Rect(gx - 110, gy - 42, 220, 24), c.data.name, UI.nameTag);
-                    GUI.Label(new Rect(gx - 20, gy - 22, 40, 22), "▼", UI.arrow);
-                    if (shotCharge > 0f)
-                    {
-                        UI.Box(new Rect(gx - 42, gy - 52, 84, 9), new Color(0, 0, 0, 0.7f));
-                        UI.Box(new Rect(gx - 41, gy - 51, 82 * shotCharge, 7), Color.Lerp(Color.green, Color.red, shotCharge));
-                    }
+                    UI.Box(new Rect(gx - 42, gy - 52, 84, 9), new Color(0, 0, 0, 0.7f));
+                    UI.Box(new Rect(gx - 41, gy - 51, 82 * t.shotCharge, 7), Color.Lerp(Color.green, Color.red, t.shotCharge));
                 }
             }
 
@@ -769,18 +865,28 @@ namespace FD
                 float a = Mathf.Clamp01(bannerTimer * 2f);
                 var old = GUI.color;
                 GUI.color = new Color(1, 1, 1, a);
-                UI.Box(new Rect(0, 120, vw, 110), new Color(0.02f, 0.04f, 0.1f, 0.6f * a));
+                bool twoLines = bannerSub.Contains("\n");
+                UI.Box(new Rect(0, 120, vw, twoLines ? 140 : 110), new Color(0.02f, 0.04f, 0.1f, 0.6f * a));
                 GUI.Label(new Rect(0, 122, vw, 70), banner, UI.banner);
-                GUI.Label(new Rect(0, 186, vw, 36), bannerSub, UI.h2c);
+                GUI.Label(new Rect(0, 186, vw, twoLines ? 70 : 36), bannerSub, UI.h2c);
                 GUI.color = old;
             }
 
             DrawRadar(new Rect(vw / 2 - 125, UI.VH - 170, 250, 160));
 
-            if (showHelp && home.human)
+            if (showHelp && TwoPlayers)
             {
-                GUI.Label(new Rect(16, UI.VH - 118, 520, 110),
-                    "WASD/стрелки — бег   Shift — спринт\nПробел/J — пас, в защите — отбор\nE/L — навес/пас на ход   F/K (держать) — удар\nQ/Tab — смена игрока   Esc — пауза   H — скрыть",
+                GUI.Label(new Rect(16, UI.VH - 118, 400, 110),
+                    "P1: WASD, LShift — спринт\nПробел — пас/отбор   E — навес   F — удар/подкат\nR — в разрез   C — финт/прессинг   Q — смена",
+                    UI.hint);
+                GUI.Label(new Rect(vw - 416, UI.VH - 118, 400, 110),
+                    "P2: стрелки, RShift — спринт\nJ — пас/отбор   L — навес   K — удар/подкат\nI — в разрез   O — финт/прессинг   U — смена",
+                    UI.hint);
+            }
+            else if (showHelp && home.human)
+            {
+                GUI.Label(new Rect(16, UI.VH - 138, 560, 130),
+                    "WASD/стрелки — бег   Shift — спринт\nПробел/J — пас, в защите — отбор\nE/L — навес   R/I — пас в разрез   F/K (держать) — удар\nC/O — финт с мячом, в защите — позвать на прессинг\nQ/Tab — смена игрока   Esc — пауза   H — скрыть",
                     UI.hint);
             }
 
@@ -797,7 +903,7 @@ namespace FD
             {
                 Vector2 q = RadarPoint(r, p.Pos);
                 Color col = p.isGK ? p.team.gkKit : p.team.kit;
-                if (p == home.controlled && home.human) UI.Box(new Rect(q.x - 6, q.y - 6, 12, 12), Color.yellow);
+                if (p == p.team.controlled && p.team.human) UI.Box(new Rect(q.x - 6, q.y - 6, 12, 12), p.team.playerNo == 2 ? Color.cyan : Color.yellow);
                 UI.Box(new Rect(q.x - 4, q.y - 4, 8, 8), Color.black);
                 UI.Box(new Rect(q.x - 3, q.y - 3, 6, 6), col);
             }

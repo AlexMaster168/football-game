@@ -27,12 +27,48 @@ namespace FD
         public string name, code;
         public Color kit, kit2;
         public List<PlayerData> players;   // 11 в порядке слотов
+        public CoachData coach;            // может быть null
         public int Rating => Database.TeamRating(players);
 
-        public static TeamSheet FromNation(int index)
+        /// <summary>id игроков на поле — чтобы один человек не оказался в обеих командах (Реал vs Франция).</summary>
+        public HashSet<int> Ids
         {
-            var n = Database.Nations[index];
-            return new TeamSheet { name = n.name, code = n.code, kit = n.kit, kit2 = n.kit2, players = Database.AutoLineup(n.squad) };
+            get { var s = new HashSet<int>(); foreach (var p in players) s.Add(p.id); return s; }
+        }
+
+        public static TeamSheet FromNation(int index, ICollection<int> exclude = null) => FromTeam(Database.Nations[index], exclude);
+        public static TeamSheet FromClub(int index, ICollection<int> exclude = null) => FromTeam(Database.Clubs[index], exclude);
+
+        /// <summary>Лучшие 11 команды (сборной или клуба) с поправкой на тренера: 5★ +2, 4★ +1, 2★ -1, 1★ -2.</summary>
+        public static TeamSheet FromTeam(Nation n, ICollection<int> exclude = null)
+        {
+            var pool = new List<PlayerData>();
+            foreach (var p in n.squad) if (exclude == null || !exclude.Contains(p.id)) pool.Add(p);
+            int boost = n.coach != null ? n.coach.TeamBoost : 0;
+            var numbers = new HashSet<int>();
+            var list = new List<PlayerData>();
+            foreach (var src in Database.AutoLineup(pool))
+            {
+                var p = src.Clone();
+                if (boost != 0)
+                {
+                    p.pace = Mathf.Clamp(p.pace + boost, 20, 99);
+                    p.shooting = Mathf.Clamp(p.shooting + boost, 15, 99);
+                    p.passing = Mathf.Clamp(p.passing + boost, 20, 99);
+                    p.dribbling = Mathf.Clamp(p.dribbling + boost, 15, 99);
+                    p.defending = Mathf.Clamp(p.defending + boost, 15, 99);
+                    if (p.pos == Pos.GK) p.keeping = Mathf.Clamp(p.keeping + boost, 20, 99);
+                }
+                // в клубе у игроков сборных номера могут совпасть — раздаём свободные
+                if (p.number <= 0 || !numbers.Add(p.number))
+                {
+                    int x = p.pos == Pos.GK ? 1 : 2;
+                    while (!numbers.Add(x)) x++;
+                    p.number = x;
+                }
+                list.Add(p);
+            }
+            return new TeamSheet { name = n.name, code = n.code, kit = n.kit, kit2 = n.kit2, players = list, coach = n.coach };
         }
 
         public static TeamSheet FromCareer(Career c)
@@ -43,7 +79,8 @@ namespace FD
                 code = MakeCode(c.teamName),
                 kit = new Color(0.48f, 0.17f, 0.75f),
                 kit2 = Color.white,
-                players = c.MatchLineup()
+                players = c.MatchLineup(),
+                coach = c.HiredCoach,
             };
         }
 
@@ -60,6 +97,8 @@ namespace FD
     {
         public TeamSheet home, away;
         public bool homeHuman = true;
+        /// <summary>Второй игрок управляет гостями (стрелки + J/K/L/I/O/U или второй геймпад).</summary>
+        public bool awayHuman;
         public bool knockout;
         public float durationSeconds = 240f;
         public string title = "Товарищеский матч";
@@ -89,7 +128,7 @@ namespace FD
     public struct PadInput
     {
         public Vector3 move;
-        public bool sprint, passDown, lobDown, shootHeld, shootDown, switchDown;
+        public bool sprint, passHeld, passDown, lobDown, shootHeld, shootDown, switchDown, throughDown, skillDown;
     }
 
     public class TeamController
@@ -102,10 +141,31 @@ namespace FD
         public readonly List<FootballPlayer> players = new List<FootballPlayer>();
         public FootballPlayer controlled, chaser, chaser2;
         public TeamController opp;
+        public int playerNo;             // 1 или 2 для команды под управлением человека
+        public PadInput input;
+        public float shotCharge;
+        public float callPress;          // человек позвал партнёра на двойной прессинг
 
         // модификаторы сложности (для ИИ-соперника)
         public float speedMul = 1f, reaction = 1f, tackleBonus, gkBonus;
         public bool doublePress;
+
+        // тренер и его стиль
+        public CoachData coach;
+        public float passError = 1f, passChance = 1f, forwardBias = 1.2f, lineShift;
+
+        public void ApplyCoach(CoachData c)
+        {
+            coach = c;
+            if (c == null) return;
+            switch (c.style)
+            {
+                case CoachStyle.Press: doublePress = true; tackleBonus += 0.04f; lineShift = 0.05f; break;
+                case CoachStyle.Possession: passError = 0.75f; passChance = 1.45f; break;
+                case CoachStyle.Counter: speedMul *= 1.03f; forwardBias = 2.2f; break;
+                case CoachStyle.Defense: lineShift = -0.05f; gkBonus += 0.04f; tackleBonus += 0.02f; break;
+            }
+        }
 
         public Vector3 AttackDir => new Vector3(0f, 0f, sign);
         public Vector3 OppGoal => new Vector3(0f, 0f, sign * MatchManager.HalfL);

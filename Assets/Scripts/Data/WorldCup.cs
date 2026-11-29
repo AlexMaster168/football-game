@@ -63,7 +63,7 @@ namespace FD
         public static WorldCupState New(int user)
         {
             var s = new WorldCupState { user = user };
-            var all = Enumerable.Range(0, Database.Nations.Count).ToList();
+            var all = Database.WorldCupNations.ToList();
             int mex = Database.FindNation("MEX"), can = Database.FindNation("CAN"), usa = Database.FindNation("USA");
             var hosts = new List<int> { mex, can, usa };
             var rest = all.Where(i => !hosts.Contains(i)).OrderByDescending(i => Database.Nations[i].rating).ToList();

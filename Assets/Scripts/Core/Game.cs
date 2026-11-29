@@ -14,7 +14,7 @@ namespace FD
     {
         public static Game I;
 
-        enum Scr { Main, Dream, Transfers, Training, Staff, Opponent, WCSelect, WCHub, Friendly, Settings, Match, Post }
+        enum Scr { Main, Dream, Transfers, Training, Staff, Coaches, Opponent, WCSelect, WCHub, Friendly, Settings, Match, Post }
 
         Scr scr = Scr.Main;
         Career career;
@@ -38,9 +38,11 @@ namespace FD
         float toastTimer;
 
         // выбор соперника / нации
-        Vector2 gridScroll, friendlyScrollA, friendlyScrollB;
-        int friendlyA = -1, friendlyB = -1;
-        bool friendlyWatch;
+        Vector2 gridScroll, friendlyScrollA, friendlyScrollB, coachScroll;
+        Nation friendlyA, friendlyB;
+        int friendlyMode;                 // 0 — против ИИ, 1 — вдвоём, 2 — ИИ против ИИ
+        bool oppClubs, friendlyClubsA, friendlyClubsB;
+        int coachFilter;                  // 0 все, 1 сборные, 2 клубы
 
         // ЧМ
         bool wcShowKnockout;
@@ -163,12 +165,13 @@ namespace FD
 
         int Reward(int rating) => 120 + Mathf.Max(0, rating - 60) * 12;
 
-        void PlayDreamMatch(int nation)
+        void PlayDreamMatch(Nation team)
         {
-            var away = TeamSheet.FromNation(nation);
+            var home = TeamSheet.FromCareer(career);
+            var away = TeamSheet.FromTeam(team, home.Ids);
             var cfg = new MatchConfig
             {
-                home = TeamSheet.FromCareer(career),
+                home = home,
                 away = away,
                 durationSeconds = Settings.MatchMinutes * 60f,
                 title = "Моя команда — товарищеский матч"
@@ -258,6 +261,7 @@ namespace FD
                 case Scr.Transfers: DrawTransfers(vw); break;
                 case Scr.Training: DrawTraining(vw); break;
                 case Scr.Staff: DrawStaff(vw); break;
+                case Scr.Coaches: DrawCoaches(vw); break;
                 case Scr.Opponent: DrawOpponent(vw); break;
                 case Scr.WCSelect: DrawWCSelect(vw); break;
                 case Scr.WCHub: DrawWCHub(vw); break;
@@ -354,6 +358,11 @@ namespace FD
                         selectedSlot = selectedSlot == s ? -1 : s;
                 }
             }
+
+            var hc = career.HiredCoach;
+            GUI.Label(new Rect(30, pitch.yMax + 2, 900, 26),
+                hc != null ? "Главный тренер: " + hc.name + "  " + hc.Stars + "  •  " + hc.StyleName + "  •  +" + career.CoachBonus + " ко всем характеристикам"
+                           : "Главного тренера нет — найми реального в «Персонале» (+1…+5 ко всем характеристикам)", UI.small);
 
             // скамейка
             var bench = career.OwnedPlayers().Where(p => !career.lineup.Contains(p.id)).OrderByDescending(p => p.overall).ToList();
@@ -590,6 +599,23 @@ namespace FD
                 int lvl = career.StaffLevel(i);
                 var r = new Rect(30 + (i % 3) * (cw + 10), 80 + (i / 3) * (ch + 14), cw, ch);
                 UI.Panel(r);
+                if (i == Career.Coach)
+                {
+                    // главный тренер — реальный, нанимается на тренерском рынке
+                    var hc = career.HiredCoach;
+                    GUI.Label(new Rect(r.x + 16, r.y + 10, r.width - 32, 34), role.name, UI.h2);
+                    GUI.Label(new Rect(r.x + 16, r.y + 46, r.width - 32, 26), "Реальные тренеры: +1…+5 ко всем характеристикам и свой стиль", UI.small);
+                    if (hc != null)
+                    {
+                        GUI.Label(new Rect(r.x + 16, r.y + 76, r.width - 32, 30), hc.name + "  " + hc.Stars, UI.label);
+                        GUI.Label(new Rect(r.x + 16, r.y + 106, r.width - 32, 28), hc.StyleName + "  •  +" + career.CoachBonus + "  •  был: " + hc.team, UI.small);
+                    }
+                    else GUI.Label(new Rect(r.x + 16, r.y + 86, r.width - 32, 30),
+                        lvl > 0 ? "Безымянный тренер, +" + lvl : "Не нанят", UI.label);
+                    if (GUI.Button(new Rect(r.x + 16, r.yMax - 70, r.width - 32, 54), hc != null ? "Сменить тренера" : "Выбрать тренера", UI.selButton))
+                        scr = Scr.Coaches;
+                    continue;
+                }
                 GUI.Label(new Rect(r.x + 16, r.y + 10, r.width - 32, 34), role.name, UI.h2);
                 GUI.Label(new Rect(r.x + 16, r.y + 46, r.width - 32, 26), role.desc, UI.small);
                 for (int l = 0; l < Career.MaxStaffLevel; l++)
@@ -620,33 +646,97 @@ namespace FD
             if (Back(vw)) scr = Scr.Dream;
         }
 
+        // ---------------------------------------------------------------- рынок тренеров
+
+        void DrawCoaches(float vw)
+        {
+            Header(vw, "Тренерский рынок");
+            var cur = career.HiredCoach;
+            GUI.Label(new Rect(30, 64, vw - 60, 30),
+                (cur != null ? "Сейчас: " + cur.name + " " + cur.Stars + ".  " : "") + "Тренер даёт +звёзды ко всем характеристикам основы и свой стиль игры. Прежний уходит без компенсации.", UI.small);
+            string[] tabs = { "Все", "Сборных", "Клубов" };
+            for (int i = 0; i < tabs.Length; i++)
+                if (GUI.Button(new Rect(30 + i * 150, 96, 140, 36), tabs[i], coachFilter == i ? UI.tabOn : UI.tab)) { coachFilter = i; coachScroll = Vector2.zero; }
+
+            var teams = Database.AllTeams.Where(t => t.coach != null && (coachFilter == 0 || (coachFilter == 2) == t.isClub));
+            var list = teams.Select(t => t.coach).OrderByDescending(c => c.stars).ThenBy(c => c.name).ToList();
+
+            var area = new Rect(30, 140, vw - 60, UI.VH - 230);
+            UI.Panel(area);
+            GUI.Label(new Rect(area.x + 12, area.y + 6, 300, 26), "Тренер", UI.small);
+            GUI.Label(new Rect(area.x + 320, area.y + 6, 260, 26), "Команда", UI.small);
+            GUI.Label(new Rect(area.x + 580, area.y + 6, 130, 26), "Уровень", UI.small);
+            GUI.Label(new Rect(area.x + 720, area.y + 6, 300, 26), "Стиль", UI.small);
+            float rowH = 38;
+            var view = new Rect(area.x + 4, area.y + 34, area.width - 8, area.height - 40);
+            var content = new Rect(0, 0, view.width - 20, list.Count * rowH);
+            coachScroll = GUI.BeginScrollView(view, coachScroll, content);
+            int first = Mathf.Max(0, (int)(coachScroll.y / rowH));
+            int last = Mathf.Min(list.Count, first + (int)(view.height / rowH) + 2);
+            for (int i = first; i < last; i++)
+            {
+                var c = list[i];
+                var r = new Rect(0, i * rowH, content.width, rowH - 3);
+                bool mine = cur == c;
+                UI.Box(r, mine ? new Color(0.8f, 0.6f, 0.1f, 0.3f) : i % 2 == 0 ? new Color(1, 1, 1, 0.04f) : new Color(1, 1, 1, 0.09f));
+                GUI.Label(new Rect(r.x + 8, r.y, 310, r.height), c.name, UI.label);
+                GUI.Label(new Rect(r.x + 316, r.y, 260, r.height), c.team, UI.small);
+                GUI.Label(new Rect(r.x + 576, r.y, 130, r.height), c.Stars, UI.label);
+                GUI.Label(new Rect(r.x + 716, r.y, 300, r.height), c.StyleName + "  +" + c.DreamBonus, UI.small);
+                if (mine) { GUI.Label(new Rect(r.xMax - 200, r.y, 190, r.height), "твой тренер", UI.labelC); continue; }
+                bool can = career.coins >= c.Price;
+                GUI.enabled = can;
+                if (GUI.Button(new Rect(r.xMax - 200, r.y + 3, 190, r.height - 6), "Нанять за " + c.Price, can ? UI.selButton : UI.rowButton))
+                {
+                    if (career.HireCoach(c))
+                    {
+                        SaveSystem.SaveCareer(career);
+                        Toast(c.name + " — новый главный тренер!");
+                    }
+                }
+                GUI.enabled = true;
+            }
+            GUI.EndScrollView();
+
+            GUI.Label(new Rect(220, UI.VH - 86, vw - 260, 80),
+                string.Join("\n", Enumerable.Range(0, 4).Select(k => CoachData.StyleNames[k] + " — " + CoachData.StyleDesc[k])), UI.small);
+            if (Back(vw)) scr = Scr.Staff;
+        }
+
         // ---------------------------------------------------------------- выбор соперника
+
+        static List<Nation> TeamOrder(bool clubs, bool ascending)
+        {
+            var src = clubs ? Database.Clubs : Database.Nations;
+            return (ascending ? src.OrderBy(n => n.rating) : src.OrderByDescending(n => n.rating)).ToList();
+        }
 
         void DrawOpponent(float vw)
         {
             Header(vw, "Выбери соперника");
             int myRating = Database.TeamRating(career.LineupPlayers());
-            GUI.Label(new Rect(30, 64, vw - 60, 30), "Твой рейтинг: " + myRating + ". Чем сильнее соперник — тем больше монет за победу.", UI.small);
-            var order = Enumerable.Range(0, Database.Nations.Count).OrderBy(i => Database.Nations[i].rating).ToList();
-            int picked = NationGrid(vw, order, i => Database.Nations[i].name + "\n★ " + Database.Nations[i].rating + "   +" + Reward(Database.Nations[i].rating));
-            if (picked >= 0) PlayDreamMatch(picked);
+            GUI.Label(new Rect(30, 64, 700, 30), "Твой рейтинг: " + myRating + ". Чем сильнее соперник — тем больше монет за победу.", UI.small);
+            if (GUI.Button(new Rect(vw - 340, 60, 150, 34), "Сборные", oppClubs ? UI.tab : UI.tabOn)) { oppClubs = false; gridScroll = Vector2.zero; }
+            if (GUI.Button(new Rect(vw - 185, 60, 150, 34), "Клубы", oppClubs ? UI.tabOn : UI.tab)) { oppClubs = true; gridScroll = Vector2.zero; }
+            var picked = NationGrid(vw, TeamOrder(oppClubs, true), n => n.name + "\n★ " + n.rating + "   +" + Reward(n.rating));
+            if (picked != null) PlayDreamMatch(picked);
             if (Back(vw)) scr = Scr.Dream;
         }
 
-        int NationGrid(float vw, List<int> order, Func<int, string> text)
+        Nation NationGrid(float vw, List<Nation> order, Func<Nation, string> text)
         {
             int cols = 6;
             float gx = 30, gy = 100, gw = vw - 60, gh = UI.VH - 190;
             float bw = (gw - 20 - (cols - 1) * 8) / cols, bh = 60;
             int rows = Mathf.CeilToInt(order.Count / (float)cols);
-            int picked = -1;
+            Nation picked = null;
             gridScroll = GUI.BeginScrollView(new Rect(gx, gy, gw, gh), gridScroll, new Rect(0, 0, gw - 20, rows * (bh + 8)));
             for (int k = 0; k < order.Count; k++)
             {
-                int i = order[k];
+                var n = order[k];
                 var r = new Rect((k % cols) * (bw + 8), (k / cols) * (bh + 8), bw, bh);
-                UI.Box(new Rect(r.x, r.y, 8, r.height), Database.Nations[i].kit);
-                if (GUI.Button(new Rect(r.x + 8, r.y, r.width - 8, r.height), text(i), UI.rowButton)) picked = i;
+                UI.Box(new Rect(r.x, r.y, 8, r.height), n.kit);
+                if (GUI.Button(new Rect(r.x + 8, r.y, r.width - 8, r.height), text(n), UI.rowButton)) picked = n;
             }
             GUI.EndScrollView();
             return picked;
@@ -658,11 +748,11 @@ namespace FD
         {
             Header(vw, "ЧМ-2026: выбери сборную");
             GUI.Label(new Rect(30, 64, vw - 60, 30), "48 сборных • 12 групп • 1/16 финала • США, Мексика, Канада", UI.small);
-            var order = Enumerable.Range(0, Database.Nations.Count).OrderByDescending(i => Database.Nations[i].rating).ToList();
-            int picked = NationGrid(vw, order, i => Database.Nations[i].name + "\n★ " + Database.Nations[i].rating + "  •  " + Database.Nations[i].confed);
-            if (picked >= 0)
+            var order = Database.WorldCupNations.Select(i => Database.Nations[i]).OrderByDescending(n => n.rating).ToList();
+            var picked = NationGrid(vw, order, n => n.name + "\n★ " + n.rating + "  •  " + n.confed);
+            if (picked != null)
             {
-                wc = WorldCup.New(picked);
+                wc = WorldCup.New(picked.index);
                 SaveSystem.SaveWC(wc);
                 wcShowKnockout = false;
                 scr = Scr.WCHub;
@@ -806,23 +896,31 @@ namespace FD
         void DrawFriendly(float vw)
         {
             Header(vw, "Товарищеский матч");
-            var order = Enumerable.Range(0, Database.Nations.Count).OrderByDescending(i => Database.Nations[i].rating).ToList();
             float colW = (vw - 90) / 2;
-            GUI.Label(new Rect(30, 66, colW, 30), "Ты играешь за:", UI.h2);
-            GUI.Label(new Rect(60 + colW, 66, colW, 30), "Соперник:", UI.h2);
-            friendlyA = NationList(new Rect(30, 100, colW, UI.VH - 200), order, friendlyA, ref friendlyScrollA);
-            friendlyB = NationList(new Rect(60 + colW, 100, colW, UI.VH - 200), order, friendlyB, ref friendlyScrollB);
+            string[] labelA = { "Ты играешь за:", "Игрок 1 (WASD):", "Хозяева:" };
+            string[] labelB = { "Соперник:", "Игрок 2 (стрелки):", "Гости:" };
+            GUI.Label(new Rect(30, 66, colW - 310, 30), labelA[friendlyMode], UI.h2);
+            GUI.Label(new Rect(60 + colW, 66, colW - 310, 30), labelB[friendlyMode], UI.h2);
+            TeamTabs(new Rect(30 + colW - 300, 64, 300, 34), ref friendlyClubsA, ref friendlyScrollA);
+            TeamTabs(new Rect(60 + colW * 2 - 300, 64, 300, 34), ref friendlyClubsB, ref friendlyScrollB);
+            friendlyA = NationList(new Rect(30, 104, colW, UI.VH - 204), TeamOrder(friendlyClubsA, false), friendlyA, ref friendlyScrollA);
+            friendlyB = NationList(new Rect(60 + colW, 104, colW, UI.VH - 204), TeamOrder(friendlyClubsB, false), friendlyB, ref friendlyScrollB);
 
-            friendlyWatch = GUI.Toggle(new Rect(240, UI.VH - 62, 360, 36), friendlyWatch, "  Только смотреть (ИИ против ИИ)", UI.label);
-            GUI.enabled = friendlyA >= 0 && friendlyB >= 0 && friendlyA != friendlyB;
+            string[] modes = { "Против ИИ", "Вдвоём", "ИИ vs ИИ" };
+            for (int i = 0; i < modes.Length; i++)
+                if (GUI.Button(new Rect(220 + i * 150, UI.VH - 70, 142, 50), modes[i], friendlyMode == i ? UI.tabOn : UI.tab)) friendlyMode = i;
+            GUI.enabled = friendlyA != null && friendlyB != null && friendlyA != friendlyB;
             if (GUI.Button(new Rect(vw - 280, UI.VH - 76, 260, 62), "Начать ▶", UI.bigButton))
             {
+                var home = TeamSheet.FromTeam(friendlyA);
                 var cfg = new MatchConfig
                 {
-                    home = TeamSheet.FromNation(friendlyA),
-                    away = TeamSheet.FromNation(friendlyB),
-                    homeHuman = !friendlyWatch,
+                    home = home,
+                    away = TeamSheet.FromTeam(friendlyB, home.Ids),
+                    homeHuman = friendlyMode != 2,
+                    awayHuman = friendlyMode == 1,
                     durationSeconds = Settings.MatchMinutes * 60f,
+                    title = friendlyMode == 1 ? "Товарищеский матч • вдвоём" : "Товарищеский матч",
                 };
                 StartMatch(cfg, r =>
                 {
@@ -834,7 +932,14 @@ namespace FD
             if (Back(vw)) scr = Scr.Main;
         }
 
-        int NationList(Rect area, List<int> order, int selected, ref Vector2 scroll)
+        void TeamTabs(Rect r, ref bool clubs, ref Vector2 scroll)
+        {
+            float w = r.width / 2 - 3;
+            if (GUI.Button(new Rect(r.x, r.y, w, r.height), "Сборные", clubs ? UI.tab : UI.tabOn)) { clubs = false; scroll = Vector2.zero; }
+            if (GUI.Button(new Rect(r.x + w + 6, r.y, w, r.height), "Клубы", clubs ? UI.tabOn : UI.tab)) { clubs = true; scroll = Vector2.zero; }
+        }
+
+        Nation NationList(Rect area, List<Nation> order, Nation selected, ref Vector2 scroll)
         {
             UI.Panel(area);
             float rowH = 38;
@@ -842,11 +947,11 @@ namespace FD
             scroll = GUI.BeginScrollView(view, scroll, new Rect(0, 0, view.width - 20, order.Count * rowH));
             for (int k = 0; k < order.Count; k++)
             {
-                int i = order[k];
-                var n = Database.Nations[i];
+                var n = order[k];
                 var r = new Rect(0, k * rowH, view.width - 20, rowH - 4);
                 UI.Box(new Rect(r.x, r.y, 8, r.height), n.kit);
-                if (GUI.Button(new Rect(r.x + 10, r.y, r.width - 10, r.height), n.name + "   ★ " + n.rating, i == selected ? UI.selButton : UI.rowButton)) selected = i;
+                string coach = n.coach != null ? "   •   " + n.coach.name + " " + new string('★', n.coach.stars) : "";
+                if (GUI.Button(new Rect(r.x + 10, r.y, r.width - 10, r.height), n.name + "   ★ " + n.rating + coach, n == selected ? UI.selButton : UI.rowButton)) selected = n;
             }
             GUI.EndScrollView();
             return selected;
@@ -960,6 +1065,38 @@ namespace FD
             Log("real players: " + realCount + " / " + Database.Market.Count + ", top nations: " + string.Join(", ", top) +
                 ", ENG XI: " + string.Join(", ", Database.AutoLineup(Database.Nations[Database.FindNation("ENG")].squad).Select(p => p.name)));
 
+            // сборные вне ЧМ, клубы, тренеры
+            Log("nations: " + Database.Nations.Count + " (WC " + Database.WorldCupNations.Count() + "), clubs: " + Database.Clubs.Count + ", coaches: " + Database.Coaches.Count +
+                ", RU teams: " + Database.AllTeams.Count(t => t.code == "RUS" || t.country == "Россия"));
+            Log("top clubs: " + string.Join(", ", Database.Clubs.OrderByDescending(c => c.rating).Take(8).Select(c => c.code + " " + c.rating + " (" + c.coach.name + ")")));
+            Log("UA clubs: " + string.Join(", ", Database.Clubs.Where(c => c.country == "Украина").Select(c => c.name + " " + c.rating + " real " + c.squad.Count(p => p.real) + "/" + c.squad.Count)));
+            foreach (var code in new[] { "RMA", "BAR", "SHA", "DYN", "MIA" })
+            {
+                var cl = Database.Clubs[Database.FindClub(code)];
+                Log(code + " XI: " + string.Join(", ", Database.AutoLineup(cl.squad).Select(p => p.name + " " + p.overall)));
+            }
+            Log("weak clubs (<12 real): " + string.Join(", ", Database.Clubs.Where(c => c.squad.Count(p => p.real) < 12).Select(c => c.code + " " + c.squad.Count(p => p.real))));
+            var rmaSheet = TeamSheet.FromClub(Database.FindClub("RMA"));
+            var fraFree = TeamSheet.FromNation(Database.FindNation("FRA"), rmaSheet.Ids);
+            var fraFull = TeamSheet.FromNation(Database.FindNation("FRA"));
+            Log("clash RMA vs FRA: shared before " + fraFull.players.Count(p => rmaSheet.Ids.Contains(p.id)) + ", after " + fraFree.players.Count(p => rmaSheet.Ids.Contains(p.id)) +
+                ", FRA XI " + fraFree.players.Count + ", RMA numbers unique " + (rmaSheet.players.Select(p => p.number).Distinct().Count() == 11) +
+                ", BAR coach boost " + Database.Clubs[Database.FindClub("BAR")].coach.TeamBoost);
+            career.coins = 30000;
+            var guardiola = Database.FindCoach("Pep Guardiola");
+            bool hiredCoach = career.HireCoach(guardiola);
+            Log("hire coach " + guardiola.name + " ok=" + hiredCoach + " bonus=" + career.CoachBonus + " coins " + career.coins);
+            scr = Scr.Coaches;
+            yield return new WaitForSeconds(0.5f);
+            Shot("shot_coaches.png");
+            yield return new WaitForSeconds(0.3f);
+            friendlyClubsA = true; friendlyClubsB = false; friendlyMode = 1;
+            friendlyA = Database.Clubs[Database.FindClub("SHA")]; friendlyB = Database.Nations[Database.FindNation("UKR")];
+            scr = Scr.Friendly;
+            yield return new WaitForSeconds(0.5f);
+            Shot("shot_friendly_clubs.png");
+            yield return new WaitForSeconds(0.3f);
+
             // тренировки и персонал
             career.coins = 20000;
             int before = career.Effective(buy.id).shooting, ovrBefore = career.Effective(buy.id).overall;
@@ -1052,6 +1189,59 @@ namespace FD
             while (!done && Time.realtimeSinceStartup - t0 < 60f) yield return null;
             Time.timeScale = 1f;
             Log(done ? $"human-mode match {res.homeGoals}:{res.awayGoals} pens={res.pens} {res.homePens}:{res.awayPens} outcome={res.HomeOutcome}" : "human-mode match did not finish");
+
+            // бот жмёт кнопки: автопрессинг (удержание паса), пас в разрез, тап-удар, финт
+            done = false;
+            var me = TeamSheet.FromClub(Database.FindClub("BAR"));
+            cfg = new MatchConfig { home = me, away = TeamSheet.FromClub(Database.FindClub("KRY"), me.Ids), homeHuman = true, durationSeconds = 60f, title = "Автотест управления" };
+            m = MatchManager.Create(cfg, r => { res = r; done = true; });
+            int frame = 0, throughs = 0, shotsTried = 0, presses = 0, wins = 0;
+            bool hadBall = false, shootHeld = false;
+            m.testInput = () =>
+            {
+                var inp = new PadInput();
+                var mm = MatchManager.I;
+                if (mm == null || mm.state != MatchState.Playing) return inp;
+                frame++;
+                var c = mm.home.controlled;
+                if (c == null) return inp;
+                var owner = mm.ball.owner;
+                if (owner != null && owner.team == mm.home)
+                {
+                    if (!hadBall) wins++;
+                    hadBall = true;
+                    inp.move = U.Flat(mm.home.OppGoal - c.Pos).normalized;
+                    if (shootHeld) { shootHeld = false; return inp; }          // отпустили — тап-удар
+                    if (mm.home.Progress(c.Pos) > 0.78f) { inp.shootHeld = inp.shootDown = true; shootHeld = true; shotsTried++; }
+                    else if (frame % 70 == 0) { inp.throughDown = true; throughs++; }
+                    else if (frame % 45 == 0) inp.skillDown = true;
+                }
+                else
+                {
+                    hadBall = false;
+                    if (owner != null) { inp.passHeld = true; presses++; if (frame % 20 == 0) inp.passDown = true; }
+                }
+                return inp;
+            };
+            Time.timeScale = 3f;
+            t0 = Time.realtimeSinceStartup;
+            while (!done && Time.realtimeSinceStartup - t0 < 60f) yield return null;
+            Time.timeScale = 1f;
+            Log(done ? $"controls bot: BAR {res.homeGoals}:{res.awayGoals} KRY, shots {res.homeShots}-{res.awayShots}, shot taps {shotsTried}, throughs {throughs}, press frames {presses}, regains {wins}, poss {res.homePossession:F2}"
+                     : "controls bot match did not finish");
+
+            // клуб против клуба вдвоём (ввод пустой) — режим двух игроков не должен ломать матч
+            done = false;
+            var sh = TeamSheet.FromClub(Database.FindClub("SHA"));
+            cfg = new MatchConfig { home = sh, away = TeamSheet.FromClub(Database.FindClub("DYN"), sh.Ids), homeHuman = true, awayHuman = true, durationSeconds = 30f, title = "Автотест вдвоём" };
+            m = MatchManager.Create(cfg, r => { res = r; done = true; });
+            yield return new WaitForSeconds(5f);
+            Shot("shot_match_2p.png");
+            Time.timeScale = 4f;
+            t0 = Time.realtimeSinceStartup;
+            while (!done && Time.realtimeSinceStartup - t0 < 60f) yield return null;
+            Time.timeScale = 1f;
+            Log(done ? $"2p match {res.homeName} {res.homeGoals}:{res.awayGoals} {res.awayName}" : "2p match did not finish");
             scr = Scr.Main;
 
             System.IO.File.WriteAllLines(System.IO.Path.Combine(dir, "autotest.log"), TestLog);

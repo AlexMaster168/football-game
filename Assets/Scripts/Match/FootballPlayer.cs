@@ -13,7 +13,8 @@ namespace FD
 
         public Vector3 velocity, desired;
         public bool sprint, setPiece, throwIn;
-        public float kickCooldown, stun, tackleCd, protectedTimer, decisionTimer, holdTime;
+        public float kickCooldown, stun, tackleCd, protectedTimer, decisionTimer, holdTime, skillCd, burstTimer;
+        Vector3 burstDir;
         public Celebration celebrate;
         float diveTimer, slideTimer;
 
@@ -50,7 +51,8 @@ namespace FD
             Color socks = isGK ? new Color(0.15f, 0.15f, 0.15f) : team.kit;
             rig = PlayerRig.Build(transform, data, kit, shorts, socks, isGK);
 
-            marker = U.Prim(PrimitiveType.Cylinder, transform, new Vector3(0f, 0.02f, 0f), new Vector3(1.4f, 0.01f, 1.4f), new Color(1f, 0.85f, 0.1f), "marker");
+            var mc = team.playerNo == 2 ? new Color(0.2f, 0.85f, 1f) : new Color(1f, 0.85f, 0.1f);
+            marker = U.Prim(PrimitiveType.Cylinder, transform, new Vector3(0f, 0.02f, 0f), new Vector3(1.4f, 0.01f, 1.4f), mc, "marker");
             marker.GetComponent<Renderer>().shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             marker.SetActive(false);
         }
@@ -135,36 +137,89 @@ namespace FD
 
         void HumanThink(float dt)
         {
-            var inp = M.input;
+            var inp = team.input;
             sprint = inp.sprint;
+            bool hasMove = inp.move.sqrMagnitude > 0.05f;
             desired = inp.move * MaxSpeed * (sprint ? 1.3f : 1f);
+            if (burstTimer > 0f && burstDir.sqrMagnitude > 0.01f) desired = burstDir * MaxSpeed * 1.6f;
 
             if (HasBall)
             {
+                // действие, нажатое за долю секунды до приёма, — выполняем в первое касание
+                if (buffered != Buffered.None && bufferTimer > 0f)
+                {
+                    var b = buffered;
+                    buffered = Buffered.None;
+                    Vector3 bm = hasMove ? inp.move : bufferedMove;
+                    switch (b)
+                    {
+                        case Buffered.Pass: HumanPass(bm, false); return;
+                        case Buffered.Lob: HumanPass(bm, true); return;
+                        case Buffered.Through: ThroughPass(bm); return;
+                        case Buffered.Shot: Shoot(bufferedPower, AimSide(bm)); return;
+                    }
+                }
+                buffered = Buffered.None;
+
                 if (inp.shootHeld)
                 {
-                    M.shotCharge = Mathf.Min(1f, M.shotCharge + dt * 1.25f);
+                    team.shotCharge = Mathf.Min(1f, team.shotCharge + dt * 1.25f);
                 }
-                else if (M.shotCharge > 0f)
+                else if (team.shotCharge > 0f)
                 {
-                    float power = Mathf.Max(0.2f, M.shotCharge);
-                    M.shotCharge = 0f;
-                    Shoot(power, Mathf.Abs(inp.move.x) > 0.2f ? Mathf.Clamp(inp.move.x * 1.2f, -1f, 1f) : Random.Range(-0.6f, 0.6f));
+                    // короткий тап — нормальный удар, долгое удержание — сильный (перебор улетит выше)
+                    float power = Mathf.Max(0.5f, team.shotCharge);
+                    team.shotCharge = 0f;
+                    Shoot(power, AimSide(inp.move));
                     return;
                 }
                 if (inp.passDown) HumanPass(inp.move, false);
                 else if (inp.lobDown) HumanPass(inp.move, true);
+                else if (inp.throughDown) ThroughPass(inp.move);
+                else if (inp.skillDown && skillCd <= 0f) SkillMove(inp.move);
+                return;
             }
-            else
+
+            var owner = B.owner;
+            bool loose = owner == null;
+            bool incoming = loose && (M.passReceiver == this || U.FlatDist(B.Pos, Pos) < 5f);
+
+            // автоприём: без направления игрок сам идёт навстречу мячу
+            if (!hasMove && loose && (M.passReceiver == this || U.FlatDist(B.Pos, Pos) < 9f))
             {
-                M.shotCharge = 0f;
-                if (inp.passDown && tackleCd <= 0f)
+                Vector3 to = U.Flat(M.PredictBall(this) - Pos);
+                if (to.magnitude > 0.4f) desired = to.normalized * MaxSpeed * (sprint ? 1.3f : 1.05f);
+            }
+
+            if (incoming)
+            {
+                // мяч летит ко мне — копим нажатия, а не отбираем у воздуха
+                if (inp.shootHeld) { team.shotCharge = Mathf.Min(1f, team.shotCharge + dt * 1.25f); return; }
+                if (team.shotCharge > 0f) { Buffer(Buffered.Shot, inp.move); bufferedPower = Mathf.Max(0.5f, team.shotCharge); team.shotCharge = 0f; return; }
+                if (inp.passDown) { Buffer(Buffered.Pass, inp.move); return; }
+                if (inp.lobDown) { Buffer(Buffered.Lob, inp.move); return; }
+                if (inp.throughDown) { Buffer(Buffered.Through, inp.move); return; }
+            }
+
+            {
+                team.shotCharge = 0f;
+                // удержание паса в защите — автопрессинг владельца мяча
+                if (inp.passHeld && owner != null && owner.team != team)
                 {
-                    // отбор в ногах
+                    Vector3 to = U.Flat(owner.Pos + owner.velocity * 0.3f - Pos);
+                    if (to.magnitude > 0.6f)
+                    {
+                        sprint = true;
+                        desired = (hasMove ? (to.normalized * 0.6f + inp.move.normalized * 0.4f).normalized : to.normalized) * MaxSpeed * 1.3f;
+                    }
+                }
+                // в защите финт-кнопка зовёт партнёра на двойной прессинг
+                if (inp.skillDown) team.callPress = 2.5f;
+                if (inp.passDown && tackleCd <= 0f && owner != null && owner.team != team && U.FlatDist(owner.Pos, Pos) < 2.0f)
+                {
+                    // отбор в ногах — только если владелец рядом, иначе просто бежим прессинговать
                     tackleCd = 0.45f;
-                    var o = B.owner;
-                    if (o != null && o.team != team && U.FlatDist(o.Pos, Pos) < 2.0f) TryTackle(o, 0.06f, false);
-                    else { rig.Play(RigAction.StandTackle, 0.35f); velocity += transform.forward * 3f; }
+                    TryTackle(owner, 0.06f, false);
                 }
                 else if (inp.shootDown && tackleCd <= 0f)
                 {
@@ -174,6 +229,27 @@ namespace FD
                     Slide();
                 }
             }
+        }
+
+        enum Buffered { None, Pass, Lob, Through, Shot }
+        Buffered buffered;
+        Vector3 bufferedMove;
+        float bufferedPower, bufferTimer;
+
+        void Buffer(Buffered b, Vector3 move)
+        {
+            buffered = b;
+            bufferedMove = move;
+            bufferTimer = 0.6f;
+        }
+
+        /// <summary>Сторона удара: по стрелкам (вверх — дальний угол), без направления — в угол подальше от вратаря.</summary>
+        float AimSide(Vector3 move)
+        {
+            if (Mathf.Abs(move.x) > 0.2f) return Mathf.Clamp(move.x * 1.2f, -1f, 1f);
+            var gk = team.opp.GK;
+            float side = gk.Pos.x > 0.2f ? -1f : gk.Pos.x < -0.2f ? 1f : (Pos.x > 0f ? -1f : 1f);
+            return side * Random.Range(0.55f, 0.85f);
         }
 
         void HumanPass(Vector3 move, bool lob)
@@ -190,6 +266,63 @@ namespace FD
                 v.y = lob ? 7f : 0.3f;
                 M.Kick(this, v);
             }
+        }
+
+        /// <summary>Пас в разрез: по земле на ход партнёру, в свободную зону перед ним.</summary>
+        void ThroughPass(Vector3 move)
+        {
+            Vector3 dir = move.sqrMagnitude > 0.05f ? move.normalized : team.AttackDir;
+            FootballPlayer best = null;
+            float bs = -999f;
+            foreach (var mate in team.players)
+            {
+                if (mate == this || mate.isGK) continue;
+                Vector3 to = U.Flat(mate.Pos - Pos);
+                float d = to.magnitude;
+                if (d < 5f || d > 45f) continue;
+                float al = Vector3.Dot(dir, to / d);
+                if (al < 0.2f) continue;
+                float sc = al * 3f + team.Progress(mate.Pos) * 2f + Mathf.Min(mate.NearestOpponentDist(), 6f) * 0.2f - d * 0.015f;
+                if (sc > bs) { bs = sc; best = mate; }
+            }
+            Vector3 from = U.Flat(Pos);
+            Vector3 target;
+            if (best != null)
+            {
+                // в зону за спину защитникам: вперёд по атаке и чуть по ходу партнёра
+                Vector3 run = U.Flat(best.velocity).sqrMagnitude > 1f ? U.Flat(best.velocity).normalized : team.AttackDir;
+                target = U.Flat(best.Pos) + (team.AttackDir * 0.7f + run * 0.3f).normalized * 7f;
+            }
+            else target = from + dir * 18f;
+            target = M.ClampInside(target, 2f);
+            Vector3 to2 = target - from;
+            float dist = Mathf.Max(to2.magnitude, 1f);
+            float err = (1f - data.passing / 100f) * 8f * U.Gauss() * team.passError;
+            Vector3 v = Quaternion.Euler(0f, err, 0f) * (to2 / dist) * Mathf.Clamp(9f + dist * 0.45f, 12f, 23f);
+            v.y = 0.3f;
+            M.Kick(this, v);
+            if (best != null) M.SetReceiver(best);
+        }
+
+        /// <summary>Финт-рывок: резкий уход с мячом, на долю секунды мяч нельзя отобрать.</summary>
+        void SkillMove(Vector3 move)
+        {
+            Vector3 dir = move.sqrMagnitude > 0.05f ? move.normalized : transform.forward;
+            // уходим в сторону от ближайшего соперника
+            var opp = NearestOpponent(out float od);
+            if (opp != null && od < 4f)
+            {
+                Vector3 away = U.Flat(Pos - opp.Pos).normalized;
+                Vector3 side = Vector3.Cross(Vector3.up, dir);
+                if (Vector3.Dot(side, away) < 0f) side = -side;
+                dir = (dir + side * 0.8f).normalized;
+            }
+            burstDir = U.Flat(dir).normalized;
+            burstTimer = 0.45f;
+            skillCd = 2.2f;
+            protectedTimer = Mathf.Max(protectedTimer, 0.6f + data.dribbling * 0.004f);
+            velocity = burstDir * MaxSpeed * 1.4f;
+            Sfx.Kick(0.15f);
         }
 
         void AIWithBall(float dt)
@@ -229,6 +362,7 @@ namespace FD
                 }
 
                 float pc = pressure < 2.2f ? 0.6f : pressure < 4.5f ? 0.2f : 0.06f;
+                pc *= team.passChance;
                 if (holdTime > 3f) pc += 0.35f;
                 if (Random.value < pc)
                 {
@@ -325,7 +459,7 @@ namespace FD
         {
             float prog = team.Progress(B.Pos);
             var s = Formation.Slots[slot];
-            float z = s.y * 0.75f + prog * 0.42f + 0.03f;
+            float z = s.y * 0.75f + prog * 0.42f + 0.03f + team.lineShift * 0.5f;
             if (Formation.SlotPos[slot] == FD.Pos.FWD) z = Mathf.Max(z, prog + 0.05f);
             z = Mathf.Clamp(z, 0.05f, 0.93f);
             Vector3 t = team.SlotWorld(slot, z, B.Pos.x * 0.25f);
@@ -338,7 +472,7 @@ namespace FD
         {
             float prog = team.Progress(B.Pos);
             var s = Formation.Slots[slot];
-            float z = Mathf.Clamp(s.y * 0.7f + prog * 0.35f - 0.04f, 0.04f, 0.8f);
+            float z = Mathf.Clamp(s.y * 0.7f + prog * 0.35f - 0.04f + team.lineShift, 0.04f, 0.8f);
             return team.SlotWorld(slot, z, B.Pos.x * 0.35f);
         }
 
@@ -369,7 +503,7 @@ namespace FD
                 {
                     float fwd = Vector3.Dot(n, team.AttackDir);
                     float mark = Mathf.Min(mate.NearestOpponentDist(), 6f);
-                    score = fwd * 1.2f + open * 2f + mark * 0.25f - d * 0.025f + team.Progress(mate.Pos);
+                    score = fwd * team.forwardBias + open * 2f + mark * 0.25f - d * 0.025f + team.Progress(mate.Pos);
                     if (mate.isGK) score -= 3f;
                 }
                 if (score > bestScore) { bestScore = score; best = mate; }
@@ -439,7 +573,7 @@ namespace FD
             Vector3 to = target - from;
             d = Mathf.Max(to.magnitude, 0.5f);
             Vector3 dir = to / d;
-            float err = (1f - data.passing / 100f) * 10f * U.Gauss() * (lob ? 1.3f : 1f);
+            float err = (1f - data.passing / 100f) * 10f * U.Gauss() * (lob ? 1.3f : 1f) * team.passError;
             dir = Quaternion.Euler(0f, err, 0f) * dir;
 
             Vector3 v;
@@ -547,10 +681,12 @@ namespace FD
         public void Move(float dt)
         {
             kickCooldown -= dt; stun -= dt; tackleCd -= dt; protectedTimer -= dt;
-            diveTimer -= dt; slideTimer -= dt;
+            diveTimer -= dt; slideTimer -= dt; skillCd -= dt; burstTimer -= dt; bufferTimer -= dt;
+            if (bufferTimer <= 0f) buffered = Buffered.None;
             if (HasBall) holdTime += dt;
+            else burstTimer = 0f;
 
-            float max = MaxSpeed * (sprint ? 1.3f : 1f) * (HasBall ? 0.92f : 1f);
+            float max = MaxSpeed * (sprint ? 1.3f : 1f) * (HasBall ? 0.92f : 1f) * (burstTimer > 0f ? 1.4f : 1f);
             if (stun > 0f) max *= 0.35f;
             Vector3 d = Vector3.ClampMagnitude(desired, max);
             if (slideTimer > 0f)

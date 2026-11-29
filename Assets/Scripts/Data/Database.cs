@@ -17,22 +17,69 @@ namespace FD
         public int overall;
         public string club = "";
         public bool real;
+        /// <summary>Страна игрока, если его сборной нет в игре (клубные легионеры, молодёжь клуба).</summary>
+        public string natCode = "";
 
         public int Price => Database.PriceFor(overall);
 
         public PlayerData Clone() => (PlayerData)MemberwiseClone();
-        public string NationName => nation >= 0 ? Database.Nations[nation].name : "Академия";
-        public string NationCode => nation >= 0 ? Database.Nations[nation].code : "ACD";
+        public string NationName => nation >= 0 ? Database.Nations[nation].name : !string.IsNullOrEmpty(natCode) ? natCode : "Академия";
+        public string NationCode => nation >= 0 ? Database.Nations[nation].code : !string.IsNullOrEmpty(natCode) ? natCode : "ACD";
         public string PosName => Database.PosName(pos);
     }
 
+    public enum CoachStyle { Press, Possession, Counter, Defense }
+
+    /// <summary>Реальный главный тренер: звёзды 1..5 и игровой стиль.</summary>
+    public class CoachData
+    {
+        public int id;
+        public string name, team;
+        public int stars;
+        public CoachStyle style;
+
+        /// <summary>Прибавка к характеристикам команды в матче (3★ = 0).</summary>
+        public int TeamBoost => stars - 3;
+        /// <summary>Прибавка, если нанят в «Мою команду»: 1★ +1 … 5★ +5.</summary>
+        public int DreamBonus => stars;
+        public int Price => stars >= 5 ? 22000 : stars == 4 ? 11000 : stars == 3 ? 5000 : stars == 2 ? 2000 : 800;
+        public string Stars => new string('★', stars) + new string('☆', 5 - stars);
+        public string StyleName => StyleNames[(int)style];
+
+        public static readonly string[] StyleNames = { "Прессинг", "Владение", "Контратака", "Оборона" };
+        public static readonly string[] StyleDesc =
+        {
+            "двое идут в отбор, линия выше, отборы злее",
+            "больше пасов, передачи точнее",
+            "быстрее бег, игра вперёд при первой возможности",
+            "линия ниже, защитники и вратарь надёжнее",
+        };
+
+        public static CoachStyle ParseStyle(string s)
+        {
+            switch (s)
+            {
+                case "press": return CoachStyle.Press;
+                case "possession": return CoachStyle.Possession;
+                case "counter": return CoachStyle.Counter;
+                default: return CoachStyle.Defense;
+            }
+        }
+    }
+
+    /// <summary>Команда: сборная или клуб.</summary>
     public class Nation
     {
-        public int index;
+        public int index;                // индекс в Database.Nations или Database.Clubs
         public string name, code, confed, pool;
         public int rating;
         public Color kit, kit2;
+        public bool isClub, worldCup;
+        public string country = "", clubKey = "";
+        public CoachData coach;
         public readonly List<PlayerData> squad = new List<PlayerData>();
+
+        public string Subtitle => isClub ? country : confed;
     }
 
     /// <summary>
@@ -43,6 +90,11 @@ namespace FD
     public static class Database
     {
         public static readonly List<Nation> Nations = new List<Nation>();
+        public static readonly List<Nation> Clubs = new List<Nation>();
+        public static readonly List<CoachData> Coaches = new List<CoachData>();
+        /// <summary>Первые 48 сборных в Nations — участники ЧМ-2026, остальные только для товарищеских.</summary>
+        public const int WorldCupCount = 48;
+        public static IEnumerable<int> WorldCupNations { get { for (int i = 0; i < WorldCupCount && i < Nations.Count; i++) yield return i; } }
         public static readonly Dictionary<int, PlayerData> Players = new Dictionary<int, PlayerData>();
         public static readonly List<PlayerData> Academy = new List<PlayerData>();
         public static readonly List<PlayerData> Market = new List<PlayerData>();
@@ -146,22 +198,30 @@ namespace FD
         {
             if (built) return;
             built = true;
-            for (int i = 0; i < Table.GetLength(0); i++)
+            foreach (var table in new[] { Table, TeamsData.ExtraNations })
             {
-                var n = new Nation
+                for (int r = 0; r < table.GetLength(0); r++)
                 {
-                    index = i,
-                    name = Table[i, 0],
-                    code = Table[i, 1],
-                    confed = Table[i, 2],
-                    rating = int.Parse(Table[i, 3]),
-                    pool = Table[i, 4],
-                    kit = U.Hex(Table[i, 5]),
-                    kit2 = U.Hex(Table[i, 6]),
-                };
-                Nations.Add(n);
-                GenSquad(n);
+                    int i = Nations.Count;
+                    var n = new Nation
+                    {
+                        index = i,
+                        name = table[r, 0],
+                        code = table[r, 1],
+                        confed = table[r, 2],
+                        rating = int.Parse(table[r, 3]),
+                        pool = table[r, 4],
+                        kit = U.Hex(table[r, 5]),
+                        kit2 = U.Hex(table[r, 6]),
+                        worldCup = i < WorldCupCount,
+                    };
+                    Nations.Add(n);
+                    GenSquad(n);
+                }
             }
+            BuildClubs();
+            foreach (var n in Nations) AttachCoach(n);
+            foreach (var c in Clubs) AttachCoach(c);
 
             var rng = new System.Random(2026);
             var used = new HashSet<string>();
@@ -180,7 +240,7 @@ namespace FD
         {
             var rng = new System.Random(n.index * 7919 + 17);
             var used = new HashSet<string>();
-            if (RealPlayers.Squads.TryGetValue(n.code, out var lines))
+            if (RealPlayers.Squads.TryGetValue(n.code, out var lines) || TeamsData.ExtraSquads.TryGetValue(n.code, out lines))
             {
                 LoadReal(n, lines, rng, used);
                 return;
@@ -258,6 +318,131 @@ namespace FD
 
             // рейтинг сборной — по её лучшим 11
             n.rating = TeamRating(AutoLineup(n.squad));
+        }
+
+        // ---------------------------------------------------------------- клубы и тренеры
+
+        /// <summary>
+        /// Клуб собирается из игроков сборных, у которых указан этот клуб (те же объекты — без дублей на рынке),
+        /// плюс клубные легионеры из TeamsData.ClubExtra, плюс сгенерированная молодёжь до 18 человек.
+        /// </summary>
+        static void BuildClubs()
+        {
+            var byName = new Dictionary<string, PlayerData>();
+            foreach (var p in Players.Values) if (p.real && !byName.ContainsKey(p.name)) byName[p.name] = p;
+
+            var t = TeamsData.Clubs;
+            for (int c = 0; c < t.GetLength(0); c++)
+            {
+                var club = new Nation
+                {
+                    index = c, name = t[c, 0], clubKey = t[c, 1], code = t[c, 2], country = t[c, 3], confed = t[c, 3],
+                    kit = U.Hex(t[c, 4]), kit2 = U.Hex(t[c, 5]), pool = t[c, 6], isClub = true,
+                };
+                var members = new List<PlayerData>();
+                foreach (var p in Players.Values) if (p.real && p.club == club.clubKey) members.Add(p);
+
+                if (TeamsData.ClubExtra.TryGetValue(club.clubKey, out var extra))
+                {
+                    int k = 0;
+                    foreach (var line in extra)
+                    {
+                        var f = line.Split('|');
+                        if (f.Length < 5 || byName.ContainsKey(f[0])) continue;
+                        var p = ParseLine(f, 70000 + c * 100 + k++, -1);
+                        p.club = club.clubKey;
+                        int ni = FindNation(f[4]);
+                        if (ni >= 0) p.nation = ni; else p.natCode = f[4];
+                        byName[p.name] = p;
+                        Players[p.id] = p;
+                        Market.Add(p);
+                        members.Add(p);
+                    }
+                }
+
+                members.Sort((a, b) => b.overall.CompareTo(a.overall));
+                club.squad.AddRange(members);
+
+                // добить заявку молодёжью клуба
+                var rng = new System.Random(c * 3571 + 7);
+                var used = new HashSet<string>();
+                foreach (var p in members) used.Add(p.name);
+                int baseOvr = members.Count > 0 ? members[Mathf.Min(members.Count - 1, 10)].overall - 4 : 66;
+                int Count(Pos pos) => club.squad.FindAll(x => x.pos == pos).Count;
+                int g = 0;
+                Pos[] cycle = { Pos.DEF, Pos.MID, Pos.FWD, Pos.DEF, Pos.MID };
+                while (true)
+                {
+                    Pos need;
+                    if (Count(Pos.GK) < 2) need = Pos.GK;
+                    else if (Count(Pos.DEF) < 6) need = Pos.DEF;
+                    else if (Count(Pos.MID) < 5) need = Pos.MID;
+                    else if (Count(Pos.FWD) < 4) need = Pos.FWD;
+                    else if (club.squad.Count < 18) need = cycle[g % cycle.Length];
+                    else break;
+                    int ovr = Mathf.Clamp(baseOvr + rng.Next(-3, 3), 55, 85);
+                    var p = MakePlayer(rng, 80000 + c * 100 + g, UniqueName(rng, club.pool, used), -1, need, ovr, 0);
+                    p.club = club.clubKey;
+                    p.natCode = "МОЛ";
+                    Players[p.id] = p;
+                    club.squad.Add(p);
+                    g++;
+                }
+                club.rating = TeamRating(AutoLineup(club.squad));
+                Clubs.Add(club);
+            }
+        }
+
+        static PlayerData ParseLine(string[] f, int id, int nation)
+        {
+            var pos = ParsePos(f[1]);
+            int ovr = int.Parse(f[2]);
+            var p = new PlayerData { id = id, name = f[0], nation = nation, pos = pos, overall = ovr, real = true };
+            if (pos == Pos.GK)
+            {
+                p.keeping = Mathf.Min(99, ovr + 1);
+                p.pace = ovr - 30; p.shooting = ovr - 50; p.passing = ovr - 20; p.dribbling = ovr - 40; p.defending = ovr - 45;
+            }
+            else
+            {
+                var s = f[3].Split(' ');
+                p.pace = int.Parse(s[0]); p.shooting = int.Parse(s[1]); p.passing = int.Parse(s[2]);
+                p.dribbling = int.Parse(s[3]); p.defending = int.Parse(s[4]); p.keeping = 10;
+            }
+            p.pace = Mathf.Clamp(p.pace, 20, 99); p.shooting = Mathf.Clamp(p.shooting, 15, 99);
+            p.passing = Mathf.Clamp(p.passing, 20, 99); p.dribbling = Mathf.Clamp(p.dribbling, 15, 99);
+            p.defending = Mathf.Clamp(p.defending, 15, 99);
+            return p;
+        }
+
+        static void AttachCoach(Nation n)
+        {
+            if (!TeamsData.Coaches.TryGetValue(n.code, out var line)) line = "Штаб команды|3|defense";
+            var f = line.Split('|');
+            n.coach = new CoachData
+            {
+                id = Coaches.Count, name = f[0], team = n.name,
+                stars = Mathf.Clamp(int.Parse(f[1]), 1, 5), style = CoachData.ParseStyle(f[2]),
+            };
+            Coaches.Add(n.coach);
+        }
+
+        public static int FindClub(string code)
+        {
+            for (int i = 0; i < Clubs.Count; i++) if (Clubs[i].code == code) return i;
+            return -1;
+        }
+
+        public static CoachData FindCoach(string name)
+        {
+            foreach (var c in Coaches) if (c.name == name) return c;
+            return null;
+        }
+
+        /// <summary>Все команды: сначала сборные, потом клубы.</summary>
+        public static IEnumerable<Nation> AllTeams
+        {
+            get { foreach (var n in Nations) yield return n; foreach (var c in Clubs) yield return c; }
         }
 
         static Pos ParsePos(string s)

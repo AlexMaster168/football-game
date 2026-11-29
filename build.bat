@@ -107,6 +107,9 @@ call :cp shot_wchub.png          world-cup.png
 call :cp shot_intro.png          match-intro.png
 call :cp shot_match2.png         match.png
 call :cp shot_goal.png           goal.png
+call :cp shot_coaches.png        coaches.png
+call :cp shot_friendly_clubs.png friendly-clubs.png
+call :cp shot_match_2p.png       match-2p.png
 exit /b 0
 
 :cp
